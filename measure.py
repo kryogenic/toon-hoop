@@ -39,6 +39,7 @@ and dark hair). Sizes assume 1080p footage with the dancer filling most of the f
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import re
 from pathlib import Path
@@ -52,7 +53,8 @@ from toonlib import (L_HAIR, L_SKIN, L_SKIRT, L_TOP, Clip, ellipse_band, ellipse
 
 K27 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (27, 27))
 K41 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (41, 41))
-HOOP_FIT_VERSION = 2
+K65 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (65, 65))
+HOOP_FIT_VERSION = 8
 
 
 # ------------------------------------------------------------------------------- shared
@@ -60,6 +62,52 @@ def core_thin(m: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """The matte's solid part (her body) and its thin part (the hoop's outline, fingers, wisps of hair)."""
     core = cv2.morphologyEx(m, cv2.MORPH_OPEN, K27)
     return core, m & (1 - cv2.dilate(core, np.ones((9, 9), np.uint8)))
+
+
+def solid_of(m: np.ndarray) -> np.ndarray:
+    """Her head and torso: the part of the matte too thick to be hoop, limb or hair."""
+    return cv2.morphologyEx(m, cv2.MORPH_OPEN, K65)
+
+
+def size_rule(picks: list) -> tuple[float, float] | None:
+    """How big this clip's hoop looks by how open it is: half-length = a + b * (half-width / half-length).
+
+    The hoop is one size; it looks larger the more it is tilted toward the camera. Learned from the fits that sit
+    well on their evidence, and used to turn down candidates of the wrong size.
+    """
+    sel = np.array([c[:7] for c in picks if c is not None and c[6] >= 0.75])
+    if len(sel) < 8:
+        return None
+    r, a = sel[:, 3] / sel[:, 2], sel[:, 2]
+    b1, b0 = np.polyfit(r, a, 1)
+    for _ in range(3):
+        keep = np.abs(a - (b0 + b1 * r)) < 40
+        if keep.sum() < 6:
+            break
+        b1, b0 = np.polyfit(r[keep], a[keep], 1)
+    return float(b0), float(b1)
+
+
+def choose(pool: list, rule) -> tuple[list | None, str]:
+    """The best candidate of a frame's pool and why to doubt it: "" or some of
+    line (as thin as a straight line: a hoop seen edge-on, or not a hoop), weak (under 70% of the ring on hoop
+    pixels), rival (a very different ellipse did nearly as well); "none" when there is no candidate."""
+    if not pool:
+        return None, "none"
+
+    def worth(c):                       # fits its evidence, is the size this clip's hoop is, accounts for the big pieces
+        size = np.exp(-0.5 * ((c[2] - (rule[0] + rule[1] * c[3] / c[2])) / 45) ** 2) if rule else 1.0
+        return c[7] * size * (0.25 + c[8])
+
+    top = max(pool, key=worth)
+    doubt = []
+    if top[3] / top[2] < 0.1:
+        doubt.append("line")
+    if top[6] < 0.7:
+        doubt.append("weak")
+    if any(worth(c) >= 0.6 * worth(top) and ring_gap(c, top) > 60 for c in pool):
+        doubt.append("rival")
+    return top[:7], "+".join(doubt)
 
 
 def components(mask: np.ndarray, min_area: int) -> np.ndarray:
@@ -188,6 +236,7 @@ class HoopFitter:
         self.lo, self.hi = clip.HOOP_RADIUS
         self.span = self.hi - self.lo
         self.chest = (0.0, 0.0)
+        self.torso = [self.chest]
 
     def curve(self, p):
         cx, cy, A, B, ang = p
@@ -203,7 +252,8 @@ class HoopFitter:
         return xi, yi, w, ok & (core[yi, xi] == 0)
 
     def measure(self, p, DT, core) -> tuple[float, float]:
-        """Supported length (px), and the share of the ring's visible part that has hoop pixels under it."""
+        """Supported length (px, with the stretches across her body that follow a streak), and the share of the
+        ring's visible part (in the frame, off her body) that has hoop pixels under it."""
         xi, yi, w, vis = self.visible(p, core)
         if p[3] < 25:                                   # edge-on: both sides fall on the same line, count it once
             xi, yi, w, vis = xi[:N // 2], yi[:N // 2], w[:N // 2], vis[:N // 2]
@@ -212,16 +262,19 @@ class HoopFitter:
         return L, (L / V if V > 50 else 0.0)
 
     def inside(self, p, pt, grow: float = 120) -> bool:
-        cx, cy, A, B, ang = p
+        """Is a point of her body where the hoop could be around it? Across the hoop (its short axis) anywhere up to
+        `grow` outside, since a hoop seen edge-on is thin. Along it, no further out than 85% of the half-length: a
+        hoop around her reaches past her on both sides (hand-checked ellipses never have her beyond 73%)."""
+        cx, cy, A, B, ang = p[:5]
         c, s = np.cos(ang), np.sin(ang)
         u = (pt[0] - cx) * c + (pt[1] - cy) * s
         v = -(pt[0] - cx) * s + (pt[1] - cy) * c
-        return (u / (A + grow)) ** 2 + (v / (B + grow)) ** 2 <= 1
+        return (u / (0.85 * A)) ** 2 + (v / (B + grow)) ** 2 <= 1
 
     def score(self, p, DT, core) -> float:
         if not (self.lo < p[2] < self.hi) or p[3] < 3 or p[3] > p[2]:
             return 0.0
-        if self.clip.HOOP_AROUND_BODY and not self.inside(p, self.chest):      # she is inside the hoop
+        if self.clip.HOOP_AROUND_BODY and not any(self.inside(p, t) for t in self.torso):      # she is inside the hoop
             return 0.0
         L, f = self.measure(p, DT, core)
         return L * f * f
@@ -250,43 +303,45 @@ class HoopFitter:
 
     # ---- what counts as hoop pixels
     def evidence(self) -> list[np.ndarray]:
-        """Per frame, two masks of hoop pixels: thin matte pixels plus moving pixels away from her body, with and
-        without the wide moving patches. Also saved as thin###.png and thinb###.png."""
+        """Per frame, a mask of hoop pixels (also saved as thin###.png): thin streaks that differ from the frames around.
+
+        The hoop is never still, so against the median of the neighbouring frames it shows as a thin ring, blurred arcs
+        included. A top-hat keeps what is narrower than 41 px (her limbs and body are wider), what is there in a
+        quarter of all frames is taken off (stage lights flickering), and her body and its surroundings are left out.
+        """
         clip, nf = self.clip, self.clip.NF
         print("hoop: gathering evidence", flush=True)
         F = np.stack([clip.frame(k) for k in range(nf)])
-        cores = [core_thin(clip.matte(k)) for k in range(nf)]
-        E = np.zeros((nf, self.fh, self.fw), np.float32)
+        R = np.zeros((nf, self.fh, self.fw), np.float32)
         for k in range(nf):
             idx = [j for j in range(k - 4, k + 5) if 0 <= j < nf]
             d = np.abs(F[k].astype(np.float32) - np.median(F[idx], axis=0)).max(-1)     # differs from the frames around it
-            E[k] = cv2.GaussianBlur(d, (0, 0), 1.5) * (1 - cv2.dilate(cores[k][0], np.ones((25, 25), np.uint8)))
+            R[k] = cv2.morphologyEx(cv2.GaussianBlur(d, (0, 0), 1.5), cv2.MORPH_TOPHAT, K41)
         del F
-        # lit in many frames: stage lights, LED strips. Not the hoop.
-        static = cv2.dilate((np.mean(E > 6, axis=0) > 0.18).astype(np.uint8), np.ones((31, 31), np.uint8))
-        E = np.clip(E - np.median(E, axis=0), 0, None)
+        R = np.clip(R - np.percentile(R, 75, axis=0), 0, None)
         out = []
         for k in range(nf):
-            core, thin = cores[k]
-            thin = components(thin, 150)
-            ev = (cv2.GaussianBlur(E[k], (0, 0), 2) > 7) & (cv2.dilate(core, np.ones((61, 61), np.uint8)) == 0) & (static == 0)
-            ev = cv2.morphologyEx(ev.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-            blob = cv2.dilate(cv2.morphologyEx(ev, cv2.MORPH_OPEN, K41), K41)      # wide patches: often lights changing, not a hoop
-            pair = (thin | components(ev, 400), thin | components(ev & (1 - blob), 400))
-            cv2.imwrite(str(clip.work / "measure" / f"thin{k:03d}.png"), pair[0] * 255)
-            cv2.imwrite(str(clip.work / "measure" / f"thinb{k:03d}.png"), pair[1] * 255)
-            out.append(pair)
+            away = cv2.dilate(solid_of(clip.matte(k)), np.ones((41, 41), np.uint8)) == 0
+            ev = cv2.morphologyEx(((R[k] > 6) & away).astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+            ev = components(ev, 200)
+            cv2.imwrite(str(clip.work / "measure" / f"thin{k:03d}.png"), ev * 255)
+            out.append(ev)
         return out
 
     def set_chest(self, core) -> None:
+        """Three points down her body (chest, waist, hips) from the solid part of the matte: the hoop is around one of them."""
         ys, xs = np.where(core > 0)
         y0, y1 = ys.min(), ys.max()
-        band = (ys >= y0 + 0.20 * (y1 - y0)) & (ys <= y0 + 0.48 * (y1 - y0))
-        self.chest = (float(xs[band].mean()), float(ys[band].mean()))
+        self.torso = []
+        for lo, hi in ((0.20, 0.48), (0.42, 0.64), (0.58, 0.82)):
+            band = (ys >= y0 + lo * (y1 - y0)) & (ys <= y0 + hi * (y1 - y0))
+            self.torso.append((float(xs[band].mean()), float(ys[band].mean())))
+        self.chest = self.torso[0]
 
     # ---- fitting
     def candidates(self, thin, core, rng, keep: int = 10) -> list[list[float]]:
-        """Up to `keep` refined ellipses for one frame, best first: [cx, cy, A, B, angle, supported length, support share, score]."""
+        """Refined candidate ellipses for one frame, best fit first:
+        [cx, cy, A, B, angle, supported length, support share, score, share of the largest evidence pieces it lies on]."""
         DT = cv2.distanceTransform(1 - thin, cv2.DIST_L2, 3)
         ys, xs = np.where(thin > 0)
         if len(xs) < 300:
@@ -306,6 +361,7 @@ class HoopFitter:
             sc = self.score(p, DT, core)
             if sc > 0:
                 cands.append((sc, p))
+        open_ = []
         for _ in range(300):                                    # edge-on: a line through the hoop pixels
             i = rng.choice(len(xs), 2, replace=False)
             p0 = np.array([xs[i[0]], ys[i[0]]], float)
@@ -329,39 +385,65 @@ class HoopFitter:
                         sc = self.score(p, DT, core)
                         if sc > 0:
                             cands.append((sc, p))
+                # ... or the line is the one sharp arc of an open hoop whose other arc is blurred or behind her:
+                # ellipses lying against the line from either side
+                for c0 in ((t0 + t1) / 2, t0 + 0.6 * A, t1 - 0.6 * A):
+                    for B in (0.15 * A, 0.3 * A, 0.5 * A, 0.7 * A):
+                        for side in (1, -1):
+                            c = p0 + v * c0 + nrm * side * B
+                            p = (c[0], c[1], A, B, ang)
+                            sc = self.score(p, DT, core)
+                            if sc > 0:
+                                open_.append((sc, p))
+        # whole pieces of evidence: an ellipse through each of the largest pieces, and through each two or three of them
+        arcs = []
+        n, lab, st, _ = cv2.connectedComponentsWithStats(thin)
+        big = sorted(range(1, n), key=lambda c: -st[c, 4])[:6]
+        pts_of = {}
+        for c in big:
+            cy_, cx_ = np.where(lab == c)
+            pts_of[c] = np.c_[cx_, cy_].astype(np.float32)[::max(1, len(cx_) // 400)]
+        for r in (1, 2, 3):
+            for combo in itertools.combinations(big, r):
+                pts = np.vstack([pts_of[c] for c in combo])
+                if len(pts) < 20:
+                    continue
+                for fn in (cv2.fitEllipse, cv2.fitEllipseAMS, cv2.fitEllipseDirect):
+                    try:
+                        (cx, cy), (d1, d2), ang = fn(pts)
+                    except cv2.error:
+                        continue
+                    if not np.isfinite([cx, cy, d1, d2, ang]).all():
+                        continue
+                    if d1 < d2:
+                        d1, d2, ang = d2, d1, ang + 90
+                    p = (cx, cy, d1 / 2, d2 / 2, np.radians(ang))
+                    sc = self.score(p, DT, core)
+                    if sc > 0:
+                        arcs.append((sc, p))
+        arcs.sort(key=lambda t: -t[0])
+        open_.sort(key=lambda t: -t[0])
         cands.sort(key=lambda t: -t[0])
         out = []
-        for _, p in cands[:keep]:
+        for _, p in cands[:keep] + arcs[:keep] + open_[:keep]:
             simplex = np.array(p) + np.vstack([np.zeros(5), np.diag([10, 10, 10, 6, 0.03])])
             r = minimize(lambda q: self.auto_cost(q, DT, core), p, method="Nelder-Mead",
                          options=dict(xatol=0.2, fatol=1e-3, maxiter=1500, initial_simplex=simplex))
             sc = self.score(r.x, DT, core)
             if sc > 0:
                 out.append([float(v) for v in r.x] + list(self.measure(r.x, DT, core)) + [sc])
+        # how much of the three largest pieces of evidence each one lies on: the hoop is usually among them
+        by, bx = np.where(np.isin(lab, big[:3]))
+        by, bx = by[::max(1, len(bx) // 3000)], bx[::max(1, len(bx) // 3000)]
+        for c in out:
+            pts = ellipse_points(c, 240)
+            d = np.hypot(bx[:, None] - pts[None, :, 0], by[:, None] - pts[None, :, 1]).min(1)
+            c.append(float((d < 14).mean()))
         return sorted(out, key=lambda c: -c[7])
 
-    def fit_auto(self, pair, core, k: int):
-        """The best of four candidate searches (both evidence masks, two random draws each), and why to doubt it.
-
-        Returns (ellipse + supported length + support share, doubt) or (None, "none"). doubt is "" or some of:
-        line (a straight line fits as well as a hoop seen edge-on), weak (under 70% of the ring on hoop pixels),
-        rival (a very different ellipse scored nearly as well).
-        """
-        pool = []
-        for thin, seeds in zip(pair, ((3, 4), (5, 6))):
-            for seed in seeds:
-                pool += self.candidates(thin, core, np.random.default_rng(seed * 100 + k))
-        if not pool:
-            return None, "none"
-        top = max(pool, key=lambda c: c[7])
-        doubt = []
-        if top[3] / top[2] < 0.1:
-            doubt.append("line")
-        if top[6] < 0.7:
-            doubt.append("weak")
-        if any(c[7] >= 0.6 * top[7] and ring_gap(c, top) > 60 for c in pool):
-            doubt.append("rival")
-        return top[:7], "+".join(doubt)
+    def pool(self, thin, core, k: int) -> list[list[float]]:
+        """Candidates for frame k from two random draws."""
+        return [c for seed in (3, 4) for c in self.candidates(thin, core, np.random.default_rng(seed * 100 + k))]
 
     def fit_hint(self, thin, core, hint):
         DT = cv2.distanceTransform(1 - thin, cv2.DIST_L2, 3)
@@ -388,20 +470,22 @@ def fit_hoop(clip: Clip, refit: bool = False) -> tuple[list, dict[int, str]]:
     key = json.loads(json.dumps(mattes_key(clip) + [HOOP_FIT_VERSION, clip.HOOP_RADIUS, clip.HOOP_AROUND_BODY]))
     auto_file = work / "hoop_auto.json"
     saved = json.loads(auto_file.read_text()) if auto_file.is_file() else {}
-    cores = [core_thin(clip.matte(k))[0] for k in range(nf)]
-    if saved.get("key") == key and not refit and len(list(work.glob("thin*.png"))) >= 2 * nf:
+    cores = [solid_of(clip.matte(k)) for k in range(nf)]
+    if saved.get("key") == key and not refit and len(list(work.glob("thin*.png"))) >= nf:
         auto, doubts = saved["fits"], saved["doubts"]
         print("hoop: reusing the automatic fits (--refit to redo them)")
     else:
-        pairs = fitter.evidence()
-        auto, doubts = [], []
+        masks = fitter.evidence()
+        pools = []
         for k in range(nf):
             fitter.set_chest(cores[k])
-            e, why = fitter.fit_auto(pairs[k], cores[k], k)
-            auto.append(e)
-            doubts.append(why)
-            print(f"hoop {k}: " + ("no fit" if e is None else " ".join(f"{v:.1f}" for v in e[:4]) + f" {np.degrees(e[4]):.1f} deg") + (f"   ? {why}" if why else ""), flush=True)
-        auto_file.write_text(json.dumps(dict(key=key, fits=auto, doubts=doubts)))
+            pools.append(fitter.pool(masks[k], cores[k], k))
+            print(f"hoop {k}: {len(pools[k])} candidates", flush=True)
+        rule = size_rule([choose(p, None)[0] for p in pools])
+        if rule:
+            print(f"hoop: half-length looks like {rule[0]:.0f} + {rule[1]:.0f} x openness in this clip")
+        auto, doubts = map(list, zip(*(choose(p, rule) for p in pools)))
+        auto_file.write_text(json.dumps(dict(key=key, fits=auto, doubts=doubts, rule=rule)))
     thins = [(cv2.imread(str(work / f"thin{k:03d}.png"), 0) > 0).astype(np.uint8) for k in range(nf)]
 
     fits, chests = list(auto), []
@@ -445,7 +529,7 @@ def cmd_hoop(clip: Clip, args) -> None:
     if missing:
         print(f"no fit at all in frames {missing}: these need a HOOP_HINTS entry")
     if doubt:
-        print(f"{len(doubt)} automatic fits to look at first (roughly half of these turn out wrong): " + ", ".join(f"{k} ({why})" for k, why in doubt.items() if why != "none"))
+        print(f"{len(doubt)} automatic fits it is least sure of, look at these first: " + ", ".join(f"{k} ({why})" for k, why in doubt.items() if why != "none"))
     if hoop_complete(clip):
         gaps = {k: ring_gap(fits[k], clip.HOOP[k]) for k in range(nf) if fits[k]}
         far = {k: round(g) for k, g in gaps.items() if g > 40}

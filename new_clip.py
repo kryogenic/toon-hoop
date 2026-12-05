@@ -17,9 +17,9 @@ What it works out, and how:
   view and its drift      her travel between the first frame and the frame after the last, so the loop closes;
                           the view sits on her the way the reference clip's view does
   cut-out                 BiRefNet, in a window that follows her                             (slow: ~13 s a frame)
-  hoop                    measure.py's fit in every frame. This is the part that is not reliable: on the
-                          reference clip about 40 of 56 frames come out right. Frames it doubts are listed; they
-                          need a HOOP_HINTS entry (see below)
+  hoop                    measure.py's fit in every frame. The least reliable part: on the reference clip 53 of
+                          56 frames match the hand-checked ellipses, on other footage fewer. Frames it doubts are
+                          listed; wrong ones need a HOOP_HINTS entry (see below)
   head                    from the pose's ears and shoulders; radius by the rule that fits the reference clip's
   colours                 the reference clip's clusters, each moved to where that colour is in this footage; which
                           cluster is which carries over
