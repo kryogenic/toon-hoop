@@ -67,6 +67,37 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         help="ONNX Runtime execution provider preference (default: auto).",
     )
+    p.add_argument(
+        "--assist",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Use trained ONNX assistive models (RTMPose, HoopSeg, DancerParse, HandRefiner) (default: auto).",
+    )
+    p.add_argument(
+        "--no-assist",
+        action="store_const",
+        const="off",
+        dest="assist",
+        help="Disable trained assistive ONNX models (alias for --assist off).",
+    )
+    p.add_argument(
+        "--cutout-mode",
+        choices=("full", "dancer-only"),
+        default="full",
+        help="Cutout target: 'full' (subject + hoop) or 'dancer-only' (erase hoop) (default: full).",
+    )
+    p.add_argument(
+        "--models-dir",
+        type=Path,
+        default=None,
+        help="Directory for cached assistive ONNX models (default: OS user cache or $EMOTE_CUTOUT_MODELS_DIR).",
+    )
+    p.add_argument(
+        "--models-archive",
+        type=Path,
+        default=None,
+        help="Offline .tar.gz bundle of assistive ONNX models to verify and extract into --models-dir.",
+    )
 
     p.add_argument(
         "--min-speck-area",
@@ -173,6 +204,12 @@ def config_from_args(args: argparse.Namespace) -> CutoutConfig:
     if args.matte_onnx is not None:
         cfg_kwargs["matte_onnx"] = args.matte_onnx.expanduser()
     cfg_kwargs["device"] = args.device
+    cfg_kwargs["assist"] = args.assist
+    cfg_kwargs["cutout_mode"] = args.cutout_mode
+    if args.models_dir is not None:
+        cfg_kwargs["models_dir"] = args.models_dir.expanduser()
+    if args.models_archive is not None:
+        cfg_kwargs["models_archive"] = args.models_archive.expanduser()
 
     cfg_kwargs["min_speck_area"] = args.min_speck_area
     cfg_kwargs["erase_overlays"] = tuple(parse_overlay_box(s) for s in args.erase_overlay)

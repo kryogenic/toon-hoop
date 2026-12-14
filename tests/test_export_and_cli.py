@@ -85,6 +85,7 @@ class EndToEndPipelineTests(unittest.TestCase):
                 work_dir=work_dir,
                 sizes=(512, 112, 56, 28),
                 workers=2,
+                assist="off",
             )
 
             res1 = run_pipeline(cfg, session_factory=_FakeMatteSession)
@@ -144,6 +145,7 @@ class EndToEndPipelineTests(unittest.TestCase):
                     "--out", str(cli_out),
                     "--name", "cached",
                     "--sizes", "112", "56", "28",
+                    "--no-assist",
                     "--workers", "1",
                 ]
             )
@@ -178,6 +180,7 @@ class EndToEndPipelineTests(unittest.TestCase):
                     "--mattes-dir", str(work_dir / "pm"),
                     "--sizes", "512", "56",
                     "--no-png-frames",
+                    "--no-assist",
                     "--workers", "1",
                 ]
             )

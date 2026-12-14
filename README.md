@@ -2,7 +2,7 @@
 
 Standalone real-life transparent-background animated emote cutout tool for Linux, macOS, and Windows (GPU or CPU).
 
-Takes a video clip (`.mp4`, `.mov`, `.mkv`, `.webm`), a pre-extracted frames directory, or a `.py` clip config, runs BiRefNet foreground matting via `rembg` + ONNX Runtime, heals/decontaminates edges, and exports:
+Takes a video clip (`.mp4`, `.mov`, `.mkv`, `.webm`), a pre-extracted frames directory, or a `.py` clip config, runs BiRefNet foreground matting via `rembg` + ONNX Runtime fused with custom-trained assistive ONNX models (`hoop_seg`, `dancer_parse`, `hand_refine`, `rtmpose_m`), heals/decontaminates edges, and exports:
 
 - Full 8-bit alpha lossless animated **WebP** (`512`, `112`, `56`, `28` by default)
 - 1-bit alpha ordered-Bayer-dithered **GIF** with automatic Twitch `< 1 MB` palette & frame-stride optimization on `<= 112px` sizes
@@ -23,7 +23,7 @@ Takes a video clip (`.mp4`, `.mov`, `.mkv`, `.webm`), a pre-extracted frames dir
 
 CPU (Linux, macOS, Windows):
 ```bash
-pip install emote_cutout-0.1.0-py3-none-any.whl
+pip install emote_cutout-0.2.0-py3-none-any.whl
 ```
 
 With NVIDIA CUDA GPU acceleration (Linux / Windows):
@@ -37,7 +37,7 @@ pip install -e .          # CPU (or CoreML/DirectML depending on onnxruntime pac
 pip install -e ".[gpu]"   # NVIDIA CUDA
 ```
 
-### Portable Archive (`emote-cutout-portable-v0.1.0.zip`)
+### Portable Archive (`emote-cutout-portable-v0.2.0.zip`)
 
 Unzip and run — the bootstrapper creates `.venv` automatically (using `uv` if available, else `venv`):
 
@@ -116,7 +116,22 @@ OUT_STEM = "dance-emote"
 MATTE_MODEL = "birefnet-general"
 ```
 
-### 5. Useful Options
+### 5. Trained Assistive ONNX Models (`--assist auto` by default)
+
+By default (`--assist auto`), `emote-cutout` downloads and SHA-256-verifies `emote-cutout-models-v1.tar.gz` into your OS cache (`~/.cache/emote-cutout/models/v1` on Linux/macOS, `%LOCALAPPDATA%\emote-cutout\models\v1` on Windows, or `$EMOTE_CUTOUT_MODELS_DIR`):
+
+- `rtmpose_m.onnx`: 17-keypoint body pose tracker (`192x256` SimCC, CPU)
+- `hoop_seg.onnx`: 12-channel temporal hoop segmenter (`960x544`)
+- `dancer_parse.onnx`: 18-channel temporal hoop-ignoring subject parser (`960x544`) with torso-collapse silhouette recovery
+- `hand_refine.onnx`: 14-channel native `256x256` wrist/hand refiner
+
+Options:
+- `--assist {auto,on,off}` (`--no-assist` is an alias for `--assist off`): `auto` falls back to stock BiRefNet with a warning if offline without cached models; `on` requires the trained models.
+- `--cutout-mode {full,dancer-only}`: `full` (default) preserves subject + hoop arcs and refines fingers while preserving gripped hoops; `dancer-only` removes off-body hoop arcs and erases gripped hoop stubs in wrist boxes.
+- `--models-dir <dir>`: Override the assistive models cache directory.
+- `--models-archive <path>`: Offline import and SHA-256 verification from a local `emote-cutout-models-v1.tar.gz`.
+
+### 6. Useful Options
 
 - `--device auto|cuda|coreml|dml|cpu`: Select ONNX Runtime execution provider (default: `auto`)
 - `--model birefnet-general` / `--matte-onnx /path/to/model.onnx`: Choose `rembg` model or offline ONNX file

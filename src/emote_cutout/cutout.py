@@ -16,6 +16,11 @@ import numpy as np
 from PIL import Image
 from scipy import ndimage as ndi
 
+from emote_cutout.assist import (
+    AssistArtifacts,
+    fuse_assisted_alpha,
+    run_assist_pipeline,
+)
 from emote_cutout.config import CutoutConfig
 from emote_cutout.export import (
     build_preview_sheet,
@@ -30,6 +35,7 @@ from emote_cutout.extract import (
     list_sorted_images,
 )
 from emote_cutout.framing import FramingPlan, build_framing_plan
+from emote_cutout.models import resolve_models
 
 
 @dataclass(frozen=True)
@@ -46,6 +52,7 @@ class CutoutResult:
     gif_paths: tuple[Path, ...]
     png_frames_dir: Path | None
     preview_path: Path | None
+    assist_used: bool = False
 
 
 def normalize_alpha(
@@ -228,18 +235,33 @@ def _scan_matte_geometry(
     alpha_low: float,
     alpha_high: float,
     min_speck_area: int,
+    assist_artifacts: AssistArtifacts | None = None,
+    cutout_mode: str = "full",
 ) -> tuple[int, int, list[tuple[int, int, int, int] | None], list[float | None]]:
     """Measure frame size, cleaned foreground bboxes, and horizontal centroids across mattes."""
     bboxes: list[tuple[int, int, int, int] | None] = []
     centroids_x: list[float | None] = []
     fw, fh = 0, 0
 
-    for mp in matte_paths:
+    for k, mp in enumerate(matte_paths):
         m = cv2.imread(str(mp), cv2.IMREAD_GRAYSCALE)
         if m is None:
             raise FileNotFoundError(f"Failed to read matte image: {mp}")
         fh, fw = m.shape[:2]
         alpha_f = remove_specks(normalize_alpha(m, alpha_low, alpha_high), min_speck_area=min_speck_area)
+        if assist_artifacts is not None:
+            d_lab = cv2.imread(str(assist_artifacts.dancer_paths[k]), cv2.IMREAD_GRAYSCALE)
+            s_u8 = cv2.imread(str(assist_artifacts.seg_paths[k]), cv2.IMREAD_GRAYSCALE)
+            if d_lab is not None:
+                if cutout_mode == "dancer-only":
+                    alpha_f = np.maximum(alpha_f, (d_lab > 0).astype(np.float32))
+                    if s_u8 is not None:
+                        d_keep = cv2.dilate((d_lab > 0).astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+                        alpha_f = np.where((s_u8 > 127) & (~d_keep), 0.0, alpha_f)
+                else:
+                    alpha_f = np.maximum(alpha_f, (d_lab > 0).astype(np.float32))
+                    if s_u8 is not None:
+                        alpha_f = np.maximum(alpha_f, (s_u8 > 127).astype(np.float32))
         ys, xs = np.nonzero(alpha_f > 0.05)
         if len(ys) == 0:
             bboxes.append(None)
@@ -269,6 +291,12 @@ class _FrameJob:
     min_speck_area: int
     erase_overlays: tuple[tuple[int, int, int, int], ...]
     decontaminate: bool
+    clean_bg_path: Path | None = None
+    seg_path: Path | None = None
+    prob_path: Path | None = None
+    dancer_path: Path | None = None
+    hand_boxes: tuple[tuple[int, int, int, np.ndarray], ...] = ()
+    cutout_mode: str = "full"
 
 
 def _process_frame_job(job: _FrameJob) -> tuple[int, dict[int, bytes]]:
@@ -287,6 +315,28 @@ def _process_frame_job(job: _FrameJob) -> tuple[int, dict[int, bytes]]:
 
     alpha_f = normalize_alpha(m, job.alpha_low, job.alpha_high)
     alpha_f = remove_specks(alpha_f, min_speck_area=job.min_speck_area)
+
+    if (
+        job.clean_bg_path is not None
+        and job.seg_path is not None
+        and job.dancer_path is not None
+    ):
+        bg_bgr = cv2.imread(str(job.clean_bg_path), cv2.IMREAD_COLOR)
+        seg_u8 = cv2.imread(str(job.seg_path), cv2.IMREAD_GRAYSCALE)
+        dancer_lab = cv2.imread(str(job.dancer_path), cv2.IMREAD_GRAYSCALE)
+        prob_u8 = cv2.imread(str(job.prob_path), cv2.IMREAD_GRAYSCALE) if job.prob_path is not None else None
+        if bg_bgr is not None and seg_u8 is not None and dancer_lab is not None:
+            clean_bg = cv2.cvtColor(bg_bgr, cv2.COLOR_BGR2RGB)
+            alpha_f = fuse_assisted_alpha(
+                rgb_u8=rgb,
+                a_pm=alpha_f,
+                clean_bg_u8=clean_bg,
+                seg_u8=seg_u8,
+                dancer_lab=dancer_lab,
+                hoop_prob_u8=prob_u8,
+                hand_boxes=job.hand_boxes,
+                cutout_mode=job.cutout_mode,
+            )
 
     rgb_f32 = rgb.astype(np.float32)
     if job.decontaminate:
@@ -369,11 +419,30 @@ def run_pipeline(
             session_factory=session_factory,
         )
 
+    assist_artifacts: AssistArtifacts | None = None
+    model_paths = resolve_models(
+        assist=cfg.assist,
+        models_dir=cfg.models_dir,
+        models_archive=cfg.models_archive,
+    )
+    if model_paths is not None:
+        assist_artifacts = run_assist_pipeline(
+            frame_paths=frame_paths,
+            matte_paths=matte_paths,
+            model_paths=model_paths,
+            work_dir=work_dir,
+            heads=cfg.heads,
+            device=cfg.device,
+            force=cfg.force,
+        )
+
     fw, fh, bboxes, centroids_x = _scan_matte_geometry(
         matte_paths=matte_paths,
         alpha_low=cfg.alpha_low,
         alpha_high=cfg.alpha_high,
         min_speck_area=cfg.min_speck_area,
+        assist_artifacts=assist_artifacts,
+        cutout_mode=cfg.cutout_mode,
     )
     plan = build_framing_plan(
         frame_w=fw,
@@ -409,6 +478,12 @@ def run_pipeline(
             min_speck_area=cfg.min_speck_area,
             erase_overlays=cfg.erase_overlays,
             decontaminate=cfg.decontaminate,
+            clean_bg_path=assist_artifacts.clean_bg_path if assist_artifacts is not None else None,
+            seg_path=assist_artifacts.seg_paths[k] if assist_artifacts is not None else None,
+            prob_path=assist_artifacts.prob_paths[k] if assist_artifacts is not None else None,
+            dancer_path=assist_artifacts.dancer_paths[k] if assist_artifacts is not None else None,
+            hand_boxes=assist_artifacts.hand_boxes.get(k, ()) if assist_artifacts is not None else (),
+            cutout_mode=cfg.cutout_mode,
         )
         for k in range(nf)
     ]
@@ -481,4 +556,5 @@ def run_pipeline(
         gif_paths=tuple(gif_paths),
         png_frames_dir=png_frames_dir,
         preview_path=preview_path,
+        assist_used=assist_artifacts is not None,
     )

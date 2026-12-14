@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 from emote_cutout.config import CutoutConfig, load_clip_config
 from emote_cutout.cutout import CutoutResult, run_pipeline

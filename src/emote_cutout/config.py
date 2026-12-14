@@ -80,6 +80,11 @@ class CutoutConfig:
     matte_crop: tuple[float, float, int] | None = None
     device: str = "auto"
 
+    assist: str = "auto"
+    cutout_mode: str = "full"
+    models_dir: Path | None = None
+    models_archive: Path | None = None
+
     min_speck_area: int = 350
     erase_overlays: tuple[tuple[int, int, int, int], ...] = field(default_factory=tuple)
     decontaminate: bool = True
