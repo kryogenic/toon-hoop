@@ -236,6 +236,38 @@ def select_ort_providers(device: str, available: list[str] | tuple[str, ...]) ->
     return chosen
 
 
+class BiRefNetMattingOnnxSession:
+    """Pure ONNX Runtime session for BiRefNet-matting / BiRefNet-HR-matting continuous alpha models."""
+
+    def __init__(self, onnx_path: Path, providers: list[str], input_size: int = 1024) -> None:
+        import onnxruntime as ort
+
+        self.onnx_path = Path(onnx_path)
+        self.input_size = int(input_size)
+        self.inner_session = ort.InferenceSession(str(self.onnx_path), providers=providers)
+        self._in_name = self.inner_session.get_inputs()[0].name
+        self._mean = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 3, 1, 1)
+        self._std = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 3, 1, 1)
+
+    def predict(self, img: Image.Image, *args: Any, **kwargs: Any) -> list[Image.Image]:
+        rgb = img.convert("RGB")
+        resized = rgb.resize((self.input_size, self.input_size), Image.Resampling.BILINEAR)
+        arr = np.asarray(resized, dtype=np.float32) * (1.0 / 255.0)
+        x = (arr.transpose(2, 0, 1)[None] - self._mean) / self._std
+        out = self.inner_session.run(None, {self._in_name: np.ascontiguousarray(x, dtype=np.float32)})[0]
+        pred = np.squeeze(out).astype(np.float32)
+        if pred.ndim == 3:
+            pred = pred[0]
+        # Apply sigmoid when output consists of raw logits outside [0, 1]
+        if float(pred.min()) < -0.05 or float(pred.max()) > 1.05:
+            pred = 1.0 / (1.0 + np.exp(-np.clip(pred, -40.0, 40.0)))
+        pred = np.clip(pred, 0.0, 1.0)
+        mask = Image.fromarray(np.clip(np.rint(pred * 255.0), 0, 255).astype(np.uint8), mode="L")
+        if mask.size != img.size:
+            mask = mask.resize(img.size, Image.Resampling.LANCZOS)
+        return [mask]
+
+
 def create_matte_session(
     model_name: str = "birefnet-general",
     device: str = "auto",
@@ -252,6 +284,26 @@ def create_matte_session(
             pass
 
     providers = select_ort_providers(device, ort.get_available_providers())
+
+    norm_name = model_name.lower().strip()
+    if norm_name in ("birefnet-matting", "birefnet-hr-matting"):
+        input_size = 2048 if norm_name == "birefnet-hr-matting" else 1024
+        if matte_onnx is not None:
+            onnx_path = Path(matte_onnx).expanduser().resolve()
+            if not onnx_path.is_file():
+                raise FileNotFoundError(f"Custom matte ONNX model not found: {onnx_path}")
+        elif norm_name == "birefnet-matting":
+            from emote_cutout.models import resolve_matting_model
+
+            resolved = resolve_matting_model("birefnet-matting", required=True)
+            assert resolved is not None
+            onnx_path = resolved
+        else:
+            raise ValueError(
+                "birefnet-hr-matting requires --matte-onnx <path> pointing to an exported 2048x2048 "
+                "ZhengPeng7/BiRefNet_HR-matting ONNX file."
+            )
+        return BiRefNetMattingOnnxSession(onnx_path=onnx_path, providers=providers, input_size=input_size)
 
     if matte_onnx is not None:
         onnx_path = Path(matte_onnx).expanduser().resolve()
@@ -341,18 +393,25 @@ def generate_mattes(
         fh, fw = bgr.shape[:2]
         rgb = bgr[..., ::-1]
 
+        if isinstance(sess, BiRefNetMattingOnnxSession):
+            def _predict_mask(pil_rgb: Image.Image) -> np.ndarray:
+                return np.array(sess.predict(pil_rgb)[0])
+        else:
+            def _predict_mask(pil_rgb: Image.Image) -> np.ndarray:
+                return np.array(remove(pil_rgb, session=sess, only_mask=True))
+
         if matte_crop is not None:
             c0, drift, cw = matte_crop
             cw_clamped = max(1, min(int(cw), fw))
             x0 = int(np.clip(round(c0 + drift * k / max(nf, 1)), 0, fw - cw_clamped))
             crop_rgb = np.ascontiguousarray(rgb[:, x0:x0 + cw_clamped])
-            mask = np.array(remove(Image.fromarray(crop_rgb), session=sess, only_mask=True))
+            mask = _predict_mask(Image.fromarray(crop_rgb))
             if mask.ndim == 3:
                 mask = mask[..., 0]
             full = np.zeros((fh, fw), dtype=np.uint8)
             full[:, x0:x0 + cw_clamped] = mask
         else:
-            mask = np.array(remove(Image.fromarray(np.ascontiguousarray(rgb)), session=sess, only_mask=True))
+            mask = _predict_mask(Image.fromarray(np.ascontiguousarray(rgb)))
             if mask.ndim == 3:
                 mask = mask[..., 0]
             full = mask.astype(np.uint8, copy=False)

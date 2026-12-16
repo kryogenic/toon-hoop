@@ -308,6 +308,7 @@ def run_hoop_seg_stage(
     prob_paths = [assist_dir / f"prob{k:03d}.png" for k in range(nf)]
     stamp_path = assist_dir / "hoop_stamp.json"
     key = {
+        "v": 2,
         "frames": _frame_sig_list(frame_paths),
         "mattes": _frame_sig_list(matte_paths),
         "hoop_sha256": sha256_file(hoop_onnx),
@@ -396,8 +397,66 @@ def run_hoop_seg_stage(
         if k % 50 == 0 or k == nf:
             print(f"hoop seg {k}/{nf}", flush=True)
 
+    filter_transient_hoop_flashes(seg_paths)
     _write_stamp(stamp_path, key)
     return seg_paths, prob_paths
+
+
+def filter_transient_hoop_flashes(seg_paths: list[Path], min_window_frames: int = 3) -> int:
+    """Suppress 1-2 frame isolated HoopSegNet false-positive wall flashes while preserving real hoops."""
+    nf = len(seg_paths)
+    if nf < 5:
+        return 0
+    small_masks: list[np.ndarray] = []
+    areas_full: list[int] = []
+    orig_shape: tuple[int, int] | None = None
+    for p in seg_paths:
+        m = cv2.imread(str(p), cv2.IMREAD_GRAYSCALE)
+        if m is None:
+            small_masks.append(np.zeros((136, 240), dtype=np.uint8))
+            areas_full.append(0)
+            continue
+        if orig_shape is None:
+            orig_shape = m.shape[:2]
+        areas_full.append(int((m > 127).sum()))
+        sh = max(32, m.shape[0] // 4)
+        sw = max(32, m.shape[1] // 4)
+        small_masks.append((cv2.resize(m, (sw, sh), interpolation=cv2.INTER_AREA) > 32).astype(np.uint8))
+
+    if orig_shape is None:
+        return 0
+    k_dil = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (31, 31))
+    dilated = [
+        cv2.dilate(sm, k_dil) > 0 if areas_full[i] >= 350 else np.zeros_like(sm, dtype=bool)
+        for i, sm in enumerate(small_masks)
+    ]
+
+    cleared = 0
+    for k in range(nf):
+        if areas_full[k] == 0:
+            continue
+        m_full = cv2.imread(str(seg_paths[k]), cv2.IMREAD_GRAYSCALE)
+        if m_full is None:
+            continue
+        n_cc, lab, _, _ = cv2.connectedComponentsWithStats((m_full > 127).astype(np.uint8))
+        if n_cc <= 1:
+            continue
+        sh, sw = small_masks[k].shape[:2]
+        win_lo, win_hi = max(0, k - 3), min(nf, k + 4)
+        drop_ids: list[int] = []
+        for c in range(1, n_cc):
+            comp_s = cv2.resize((lab == c).astype(np.uint8), (sw, sh), interpolation=cv2.INTER_AREA) > 0
+            if not comp_s.any():
+                continue
+            hits = sum(1 for j in range(win_lo, win_hi) if j != k and bool((comp_s & dilated[j]).any()))
+            if hits < (min_window_frames - 1):
+                drop_ids.append(c)
+        if drop_ids:
+            m_clean = m_full.copy()
+            m_clean[np.isin(lab, drop_ids)] = 0
+            cv2.imwrite(str(seg_paths[k]), m_clean)
+            cleared += len(drop_ids)
+    return cleared
 
 
 # ------------------------------------------------------------------ DancerParseNet (18-ch, 960x544)
@@ -1194,6 +1253,17 @@ def fuse_assisted_alpha(
 
     # 1. Body / limb dropout recovery (fires only where dancer_lab extends outside BiRefNet matte, >=400px)
     dancer_bin = (dancer_lab > 0).astype(np.uint8)
+    seg_bin_pre = (seg_u8 > 127).astype(np.uint8) if cutout_mode == "full" else np.zeros((fh, fw), dtype=np.uint8)
+    subj_union_pre = (dancer_bin > 0) | (seg_bin_pre > 0)
+    # When DancerParse detects the dancer, suppress far-away BiRefNet room hallucinations outside a generous envelope
+    if int(dancer_bin.sum()) >= 200:
+        ys_u, xs_u = np.nonzero(subj_union_pre)
+        subj_h = max(1, int(ys_u.max()) - int(ys_u.min()) + 1)
+        r_env = int(np.clip(round(0.08 * subj_h), 28, 72))
+        k_env = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r_env + 1, 2 * r_env + 1))
+        env = cv2.GaussianBlur(cv2.dilate(subj_union_pre.astype(np.uint8), k_env).astype(np.float32), (0, 0), 3.0)
+        a_pm = np.where(env < 0.02, 0.0, a_pm * np.clip(env, 0.0, 1.0)).astype(np.float32)
+
     pm_near = cv2.dilate((a_pm >= 0.45).astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)))
     missing_core = (dancer_bin > 0) & (pm_near == 0)
     a_body_rec = np.zeros_like(a_pm)

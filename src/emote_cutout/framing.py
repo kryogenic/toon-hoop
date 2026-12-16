@@ -82,6 +82,7 @@ def build_framing_plan(
     pad: float = 0.08,
     small_zoom: bool = True,
     heads: dict[int, tuple[float, float, float]] | None = None,
+    extra_pad_ratio: float = 0.0,
 ) -> FramingPlan:
     """Resolve view box (explicit or auto-framed from matte bboxes) and Gaussian tracking curve."""
     valid_boxes = [b for b in bboxes if b is not None]
@@ -102,7 +103,8 @@ def build_framing_plan(
         bh = frame_h
 
     if view is None:
-        side = max(64, int(round(max(bw, bh) * (1.0 + 2.0 * max(0.0, pad)))))
+        eff_pad = max(0.0, float(pad)) + max(0.0, float(extra_pad_ratio))
+        side = max(64, int(round(max(bw, bh) * (1.0 + 2.0 * eff_pad))))
         resolved_view = side
         resolved_x0 = float(view_x0) if view_x0 is not None else float(subj_cx - 0.5 * resolved_view)
         resolved_y0 = float(view_y0) if view_y0 is not None else float(subj_cy - 0.5 * resolved_view)

@@ -11,6 +11,7 @@ from emote_cutout import __version__
 from emote_cutout.config import (
     CutoutConfig,
     load_clip_config,
+    parse_border_color,
     parse_overlay_box,
     parse_sizes,
 )
@@ -59,8 +60,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Apply smooth subject-tracking zoom on <=56px/<=28px emotes (default: enabled).",
     )
 
-    p.add_argument("--model", type=str, default=None, help="rembg model name (default: birefnet-general).")
-    p.add_argument("--matte-onnx", type=Path, default=None, help="Path to local ONNX model file for offline matting.")
+    p.add_argument(
+        "--model",
+        type=str,
+        default=None,
+        help="Stage-1 matte model name (default: birefnet-general; also supports birefnet-matting, birefnet-hr-matting, ben3, bria-rmbg).",
+    )
+    p.add_argument("--matte-onnx", type=Path, default=None, help="Path to local ONNX model file for offline Stage-1 matting.")
     p.add_argument(
         "--device",
         choices=("auto", "cuda", "coreml", "dml", "cpu"),
@@ -98,6 +104,24 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Offline .tar.gz bundle of assistive ONNX models to verify and extract into --models-dir.",
     )
+    p.add_argument(
+        "--hoop-onnx",
+        type=Path,
+        default=None,
+        help="Override hoop_seg.onnx with a custom/retrained ONNX model file.",
+    )
+    p.add_argument(
+        "--dancer-onnx",
+        type=Path,
+        default=None,
+        help="Override dancer_parse.onnx with a custom/retrained ONNX model file.",
+    )
+    p.add_argument(
+        "--hand-onnx",
+        type=Path,
+        default=None,
+        help="Override hand_refine.onnx with a custom/retrained ONNX model file.",
+    )
 
     p.add_argument(
         "--min-speck-area",
@@ -116,7 +140,103 @@ def build_parser() -> argparse.ArgumentParser:
         "--decontaminate",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Decontaminate exterior background color on semi-transparent edges (default: enabled).",
+        help="Decontaminate exterior background color on edges (default: enabled).",
+    )
+    p.add_argument(
+        "--decontam-method",
+        choices=("ml", "local", "off"),
+        default=None,
+        help="Foreground color decontamination solver: 'ml' (PyMatting multi-level, default), 'local' (fast edge unmix), or 'off'.",
+    )
+    p.add_argument(
+        "--outline",
+        "--bright-outline",
+        dest="outline",
+        choices=("cutout", "border", "off"),
+        default=None,
+        help=(
+            "Bright background outline & hair-to-shoulder pocket handling: "
+            "'cutout' (default: ViTMatte/EdgeMatte refinement + ML decontamination + rim fade), "
+            "'border' (clean cutout + smooth fading outer border), or 'off' (legacy v0.2 pipeline)."
+        ),
+    )
+    p.add_argument(
+        "--no-outline",
+        "--no-bright-outline",
+        action="store_const",
+        const="off",
+        dest="outline",
+        help="Disable bright-outline refinement and border (alias for --outline off).",
+    )
+    p.add_argument(
+        "--outline-fade",
+        "--bright-outline-fade",
+        dest="outline_fade",
+        type=float,
+        default=None,
+        help="Strength of perceptual rim calming & bright-edge fade (0.0..2.0; default: 1.0).",
+    )
+    p.add_argument(
+        "--matting-model",
+        "--refine-model",
+        dest="matting_model",
+        choices=("auto", "vitmatte-stream-ft", "vitmatte-small-d646", "vitmatte-small", "vitmatte-base", "fallback", "off"),
+        default=None,
+        help=(
+            "Stage-2 trimap-guided alpha matting refiner: 'auto' (default: prefers cached fine-tuned stream DCM -> "
+            "vitmatte-small-d646 -> vitmatte-small, with offline fallback), 'vitmatte-stream-ft', "
+            "'vitmatte-small-d646', 'vitmatte-small', 'vitmatte-base', 'fallback', or 'off'."
+        ),
+    )
+    p.add_argument(
+        "--matting-onnx",
+        "--refine-onnx",
+        dest="matting_onnx",
+        type=Path,
+        default=None,
+        help="Path to local offline ONNX model file for Stage-2 ViTMatte refinement.",
+    )
+    p.add_argument(
+        "--edge-matte",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Stage-3 temporal + lighting-matched EdgeMatteNet refiner ('auto' uses cached edge_matte.onnx when present and falls back to ML decontamination; default: auto).",
+    )
+    p.add_argument(
+        "--edge-matte-onnx",
+        type=Path,
+        default=None,
+        help="Path to temporal + lighting-matched EdgeMatteNet ONNX (joint alpha + neural foreground de-spill).",
+    )
+    p.add_argument(
+        "--border-color",
+        type=str,
+        default=None,
+        help="Outline border color for --outline border (default: #ffffff; supports hex #RRGGBB, R,G,B, or white/black/dark).",
+    )
+    p.add_argument(
+        "--border-width",
+        type=float,
+        default=None,
+        help="Outline border thickness in pixels at 512px reference size (default: 5.0; scales cleanly per output size).",
+    )
+    p.add_argument(
+        "--border-fade",
+        type=float,
+        default=None,
+        help="Border fade softness in [0.0..1.0] (0.0=crisp sticker border, 0.7=smooth outer fade [default], 1.0=soft glow).",
+    )
+    p.add_argument(
+        "--border-opacity",
+        type=float,
+        default=None,
+        help="Peak border opacity in [0.0..1.0] for --outline border (default: 0.90).",
+    )
+    p.add_argument(
+        "--border-inset",
+        type=float,
+        default=None,
+        help="Inward rim overlap in pixels at 512px reference size (default: 0.0 for faded border; e.g. 1.5 for crisp sticker border).",
     )
 
     p.add_argument(
@@ -210,10 +330,53 @@ def config_from_args(args: argparse.Namespace) -> CutoutConfig:
         cfg_kwargs["models_dir"] = args.models_dir.expanduser()
     if args.models_archive is not None:
         cfg_kwargs["models_archive"] = args.models_archive.expanduser()
+    if args.hoop_onnx is not None:
+        cfg_kwargs["hoop_onnx"] = args.hoop_onnx.expanduser()
+    if args.dancer_onnx is not None:
+        cfg_kwargs["dancer_onnx"] = args.dancer_onnx.expanduser()
+    if args.hand_onnx is not None:
+        cfg_kwargs["hand_onnx"] = args.hand_onnx.expanduser()
 
     cfg_kwargs["min_speck_area"] = args.min_speck_area
     cfg_kwargs["erase_overlays"] = tuple(parse_overlay_box(s) for s in args.erase_overlay)
     cfg_kwargs["decontaminate"] = args.decontaminate
+    if args.outline is not None:
+        cfg_kwargs["outline"] = args.outline
+    if args.outline_fade is not None:
+        if args.outline_fade < 0.0 or args.outline_fade > 2.0:
+            raise ValueError(f"--outline-fade must be in [0.0, 2.0], got {args.outline_fade}")
+        cfg_kwargs["outline_fade"] = float(args.outline_fade)
+    if args.matting_model is not None:
+        cfg_kwargs["matting_model"] = args.matting_model
+    if args.matting_onnx is not None:
+        cfg_kwargs["matting_onnx"] = args.matting_onnx.expanduser()
+    cfg_kwargs["edge_matte"] = args.edge_matte
+    if args.edge_matte_onnx is not None:
+        cfg_kwargs["edge_matte_onnx"] = args.edge_matte_onnx.expanduser()
+    if args.decontam_method is not None:
+        cfg_kwargs["decontam_method"] = args.decontam_method
+        if args.decontam_method == "off":
+            cfg_kwargs["decontaminate"] = False
+    elif not args.decontaminate:
+        cfg_kwargs["decontam_method"] = "off"
+    if args.border_color is not None:
+        cfg_kwargs["border_color"] = parse_border_color(args.border_color)
+    if args.border_width is not None:
+        if args.border_width < 0.0:
+            raise ValueError(f"--border-width must be >= 0, got {args.border_width}")
+        cfg_kwargs["border_width"] = float(args.border_width)
+    if args.border_fade is not None:
+        if args.border_fade < 0.0 or args.border_fade > 1.0:
+            raise ValueError(f"--border-fade must be in [0.0, 1.0], got {args.border_fade}")
+        cfg_kwargs["border_fade"] = float(args.border_fade)
+    if args.border_opacity is not None:
+        if args.border_opacity < 0.0 or args.border_opacity > 1.0:
+            raise ValueError(f"--border-opacity must be in [0.0, 1.0], got {args.border_opacity}")
+        cfg_kwargs["border_opacity"] = float(args.border_opacity)
+    if args.border_inset is not None:
+        if args.border_inset < 0.0:
+            raise ValueError(f"--border-inset must be >= 0, got {args.border_inset}")
+        cfg_kwargs["border_inset"] = float(args.border_inset)
 
     if args.sizes is not None:
         cfg_kwargs["sizes"] = parse_sizes(args.sizes)

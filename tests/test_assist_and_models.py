@@ -20,6 +20,7 @@ from emote_cutout.assist import (
     HALF_W,
     HAND_SIZE,
     compute_clean_background,
+    filter_transient_hoop_flashes,
     fuse_assisted_alpha,
     pack_hand_tensor,
     render_pose_priors_crop,
@@ -213,6 +214,36 @@ class AssistFusionTests(unittest.TestCase):
         )
         # Gripped hoop erased in dancer-only mode!
         self.assertLess(float(dancer_only[121, 130]), 0.20)
+
+    def test_filter_transient_hoop_flashes_drops_isolated_and_keeps_persistent(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            seg_paths: list[Path] = []
+            for k in range(7):
+                m = np.zeros((360, 640), dtype=np.uint8)
+                # Real moving hoop arc present across all 7 frames on the right side
+                cv2.rectangle(m, (420 + k * 4, 80), (445 + k * 4, 240), 255, -1)
+                # 1-frame isolated false-positive wall streak in upper-left on frame 3
+                if k == 3:
+                    cv2.rectangle(m, (60, 40), (95, 160), 255, -1)
+                # 2-frame isolated false-positive flash in lower-left on frames 5..6
+                if k in (5, 6):
+                    cv2.rectangle(m, (80, 240), (120, 320), 255, -1)
+                p = root / f"seg{k:03d}.png"
+                cv2.imwrite(str(p), m)
+                seg_paths.append(p)
+
+            cleared = filter_transient_hoop_flashes(seg_paths, min_window_frames=3)
+            self.assertEqual(cleared, 3)
+
+            m3 = cv2.imread(str(seg_paths[3]), cv2.IMREAD_GRAYSCALE)
+            m5 = cv2.imread(str(seg_paths[5]), cv2.IMREAD_GRAYSCALE)
+            # Isolated 1-frame & 2-frame flashes erased!
+            self.assertEqual(int(m3[100, 75]), 0)
+            self.assertEqual(int(m5[280, 100]), 0)
+            # Real persistent moving hoop preserved on every frame!
+            self.assertEqual(int(m3[160, 440]), 255)
+            self.assertEqual(int(m5[160, 448]), 255)
 
 
 class RealOnnxSmokeTest(unittest.TestCase):
